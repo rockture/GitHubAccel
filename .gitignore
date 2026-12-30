@@ -1,0 +1,25 @@
+# Visual Studio / MSVC
+*.obj
+*.pdb
+*.ilk
+*.idb
+*.res
+*.tlog
+*.log
+*.lastbuildstate
+*.exp
+*.lib
+*.exe
+*.aps
+.vs/
+.vscode/
+x64/
+Debug/
+Release/
+
+# 运行时生成的文件（不随仓库分发）
+rules.txt
+hosts_original.bak
+hosts_active.flag
+theme.ini
+trace.log
