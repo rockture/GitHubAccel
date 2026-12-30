@@ -30,7 +30,7 @@
 
 ## 使用
 
-1. 下载 Release 中的 `GitHubAccel-v1.1.0-win64.zip`，解压到非受保护目录（如桌面、`D:\Tools\GitHubAccel`）。
+1. 下载 Release 中的 `GitHubAccel-v1.1.1-win64.zip`，解压到非受保护目录（如桌面、`D:\Tools\GitHubAccel`）。
 2. 运行 `GitHubAccel.exe`，在「加速服务」页点击「开始加速」并同意 UAC。
 3. 加速启动后会自动进入「流量监控」页。
 4. 停止加速并还原 hosts：点击「停止加速」，或在托盘右键「退出」。
@@ -41,7 +41,7 @@
 
 ```bat
 cd src
-rc /nologo /fo Resource.res Resource.rc
+rc /nologo /c65001 /fo Resource.res Resource.rc
 cl /nologo /MT /O2 /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /Fe:GitHubAccel.exe main.cpp Resource.res ^
    /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib ^
    winhttp.lib ws2_32.lib iphlpapi.lib comctl32.lib uxtheme.lib dwmapi.lib

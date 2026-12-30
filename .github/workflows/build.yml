@@ -24,7 +24,7 @@ jobs:
 
       - name: Compile resource
         working-directory: src
-        run: rc /nologo /fo Resource.res Resource.rc
+        run: rc /nologo /c65001 /fo Resource.res Resource.rc
 
       - name: Compile and link
         working-directory: src
