@@ -27,6 +27,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "ws2_32.lib")
@@ -880,8 +881,10 @@ static std::vector<std::string> ResolveDoH(const std::string& host, const std::w
 }
 
 // DoH 解析候选 IP（过滤回环，防止 hosts 造成死循环）。
-// 对齐 Steam++ DomainResolver / DnsAnalysisServiceImpl：
-//   - 按 DNS 服务器列表依次尝试，命中一个能给出 A 记录的源即采用（不每次把多个源串行轮询一遍）
+// 对齐 Steam++ DomainResolver / DnsAnalysisServiceImpl 的多 DNS 源兜底：
+//   - 并行查询所有 DoH 源并合并去重（首选服务器结果排前）。
+//     单一 DoH 可能只返回失效/被污染的 IP（实测 alidns 曾只回 57.155.223.240，
+//     全源只取首个命中的话整域名会不可达），多源合并才能互相兜底
 //   - 全部失败时才退回系统 DNS 兜底；再失败则沿用旧缓存，避免断网瞬间整个域名不可用
 static std::vector<std::string> ResolveCandidates(const std::string& host)
 {
@@ -903,11 +906,23 @@ static std::vector<std::string> ResolveCandidates(const std::string& host)
     for (const wchar_t* ep : { L"doh.pub", L"dns.alidns.com", L"doh.360.cn" })
         if (preferredDoh != ep) eps.push_back(ep);
 
+    // 并行向所有 DoH 源发起查询，再按优先级合并候选
+    std::vector<std::vector<std::string>> parts(eps.size());
+    {
+        std::vector<std::thread> ths;
+        ths.reserve(eps.size());
+        for (size_t i = 0; i < eps.size(); ++i)
+            ths.emplace_back([&, i] { parts[i] = ResolveDoH(host, eps[i]); });
+        for (auto& t : ths) t.join();
+    }
     std::vector<std::string> candidates;
     std::wstring usedEp;
-    for (const auto& ep : eps) {
-        std::vector<std::string> v = ResolveDoH(host, ep);
-        if (!v.empty()) { usedEp = ep; candidates = v; break; }
+    for (size_t i = 0; i < eps.size(); ++i) {
+        if (parts[i].empty()) continue;
+        if (usedEp.empty()) usedEp = eps[i];
+        for (const auto& ip : parts[i])
+            if (std::find(candidates.begin(), candidates.end(), ip) == candidates.end())
+                candidates.push_back(ip);
     }
     // 系统 DNS 仅在 DoH 全部失败时兜底；正常情况绝不混入，防止 hosts/Steam++ DNS 拦截污染候选 IP
     if (candidates.empty()) {
@@ -1372,6 +1387,16 @@ static SOCKET ConnectAndVerify(const std::string& host, const std::string& port,
             return s;
         }
     }
+    // 全部候选都连不上：让缓存立即过期，下次连接重新向全部 DoH 源解析，
+    // 避免一直困在已失效的旧 IP 列表里（最长要等 10 分钟 TTL）
+    EnterCriticalSection(&g_dnsCs);
+    auto it = g_dnsCache.find(host);
+    if (it != g_dnsCache.end()) {
+        it->second.updatedAt = 0;
+        it->second.bestIp.clear();
+        it->second.badIps.clear();
+    }
+    LeaveCriticalSection(&g_dnsCs);
     return INVALID_SOCKET;
 }
 

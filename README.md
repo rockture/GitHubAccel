@@ -12,7 +12,7 @@
 
 - **SNI 透传反代**：hosts 把加速域名指向本机回环地址，本地 443 读取 ClientHello 的 SNI 后转发到选出的上游 IP；不终结 TLS，不引入任何根证书。
 - **连接即验证**：用真实 ClientHello 逐个探测候选 IP，收到 ServerHello 且证书 SAN 覆盖目标域名、且不是返回 400 / `Fastly unknown domain` 的坏节点，才接受该 IP。
-- **多 DoH 解析**：依次尝试 `doh.pub` → `dns.alidns.com` → `doh.360.cn`，首个成功即用，全部失败回退系统 DNS。缓存 10 分钟，已选节点黏滞，不在后台周期重排 IP。
+- **多 DoH 解析**：并行查询 `doh.pub`、`dns.alidns.com`、`doh.360.cn` 并合并去重候选（首选源排前），任一源返回失效或污染 IP 时由其它源兜底；全部失败回退系统 DNS。缓存 10 分钟，已选节点黏滞，不在后台周期重排 IP；候选全部不可达时缓存立即失效并重新解析。
 - **每域名独立回环 IP**：`127.0.0.1`、`127.0.0.2`… 逐个分配，避免浏览器 HTTP/2 连接合并把 `github.com` 的请求复用到 `raw.githubusercontent.com` 的连接上而收到 `Fastly error: unknown domain`。
 - **连通性检测**：多线程并发（最多 16 路），先解析 A 记录，再对 `https://域名/` 发真实 HTTPS 请求，拿到任意 HTTP 响应即通过；识别 400 异常节点并分类超时 / 无法连接 / 连接中断。
 - **流量监控**：实时速率统计、曲线与按域名/上游 IP 的流量明细。
