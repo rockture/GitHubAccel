@@ -1142,7 +1142,7 @@ static bool IpIsPoison(const std::string& host, const std::string& ip)
     EnterCriticalSection(&g_dnsCs);
     auto it = g_ipVerdict.find(key);
     if (it != g_ipVerdict.end()) {
-        DWORD ttl = it->second.first ? 30 * 60 * 1000 : 10 * 60 * 1000;
+        DWORD ttl = it->second.first ? 30 * 60 * 1000 : 2 * 60 * 1000;
         if (now - it->second.second < ttl) {
             bool r = it->second.first;
             LeaveCriticalSection(&g_dnsCs);
@@ -1155,7 +1155,8 @@ static bool IpIsPoison(const std::string& host, const std::string& ip)
     HINTERNET s = WinHttpOpen(L"GitHubAccel-Probe/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (s) {
-        WinHttpSetTimeouts(s, 1500, 2000, 2000, 2500);
+        // 复检只为尽快抓到 400 坏节点页：超时宁可放行也不拖慢首包（否则首屏每个域名多等数秒）
+        WinHttpSetTimeouts(s, 600, 1000, 1000, 1500);
         HINTERNET c = WinHttpConnect(s, AsciiToWide(ip).c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
         if (c) {
             HINTERNET r = WinHttpOpenRequest(c, L"GET", L"/", nullptr, WINHTTP_NO_REFERER,
@@ -1345,81 +1346,181 @@ static std::vector<std::string> OrderedCandidates(const std::string& host, bool 
     return out;
 }
 
+// 并发竞速连接（Happy Eyeballs 思路）：同时向所有候选 IP 发起 TCP/TLS 验证，
+// 最先通过验证（收到 0x16 ServerHello 且非 400 坏节点）的获胜，其余立即关闭。
+// 原因：GitHub/Fastly 的 A 记录里常混有被丢包的失效 IP，串行逐个尝试每个要等
+// 3s 连接超时 + 4s 握手超时，浏览器页面资源早已超时失败；并发竞速后整体只需最快一路的耗时。
+struct RaceSlot {
+    std::string ip;
+    SOCKET s = INVALID_SOCKET;
+    int state = 0;          // 0=connecting 1=sending hello 2=waiting ServerHello 3=ready
+    size_t sent = 0;
+    DWORD deadline = 0;
+    std::string prefix;
+};
+
+static SOCKET RaceConnect(const std::string& host, const std::string& port,
+                          const std::vector<std::string>& cands, const std::string& hello,
+                          std::string& prefixOut)
+{
+    prefixOut.clear();
+    const size_t kMaxRace = 6;
+    std::vector<RaceSlot> slots;
+    unsigned short portNum = (unsigned short)atoi(port.c_str());
+    DWORD t0 = GetTickCount();
+    for (size_t i = 0; i < cands.size() && i < kMaxRace; ++i) {
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(portNum);
+        if (inet_pton(AF_INET, cands[i].c_str(), &addr.sin_addr) != 1) continue;
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s == INVALID_SOCKET) continue;
+        u_long nb = 1;
+        ioctlsocket(s, FIONBIO, &nb);
+        int rc = connect(s, (sockaddr*)&addr, sizeof(addr));
+        bool connecting = true;
+        if (rc == 0) {
+            connecting = false;
+        } else {
+            int err = WSAGetLastError();
+            if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+                closesocket(s);
+                continue;
+            }
+        }
+        RaceSlot sl;
+        sl.ip = cands[i];
+        sl.s = s;
+        sl.state = connecting ? 0 : (hello.empty() ? 3 : 1);
+        sl.deadline = t0 + 2500;   // TCP 连接超时
+        slots.push_back(std::move(sl));
+    }
+    if (slots.empty()) return INVALID_SOCKET;
+
+    // 非阻塞发送 hello：发完进入等待 ServerHello
+    auto pumpSend = [&](RaceSlot& sl, DWORD now) {
+        while (sl.sent < hello.size() && sl.s != INVALID_SOCKET) {
+            int n = send(sl.s, hello.data() + sl.sent, (int)(hello.size() - sl.sent), 0);
+            if (n > 0) { sl.sent += (size_t)n; continue; }
+            int e = WSAGetLastError();
+            if (n == SOCKET_ERROR && (e == WSAEWOULDBLOCK || e == WSAEINPROGRESS)) break;
+            closesocket(sl.s); sl.s = INVALID_SOCKET;
+            return;
+        }
+        if (sl.s != INVALID_SOCKET && sl.state == 1 && sl.sent >= hello.size()) {
+            sl.state = 2;
+            sl.deadline = now + 4000;  // 等待 ServerHello 超时
+        }
+    };
+
+    SOCKET winner = INVALID_SOCKET;
+    for (;;) {
+        fd_set rf, wf;
+        FD_ZERO(&rf); FD_ZERO(&wf);
+        int live = 0;
+        for (auto& sl : slots) {
+            if (sl.s == INVALID_SOCKET) continue;
+            ++live;
+            if (sl.state == 0 || sl.state == 1) FD_SET(sl.s, &wf);
+            else if (sl.state == 2) FD_SET(sl.s, &rf);
+        }
+        if (live == 0) break;
+
+        // 有 ready 候选先做坏节点复检（通常命中缓存/几百毫秒）
+        for (auto& sl : slots) {
+            if (sl.state != 3 || sl.s == INVALID_SOCKET) continue;
+            if (!hello.empty() && IpIsPoison(host, sl.ip)) {
+                MarkBadIp(host, sl.ip);
+                closesocket(sl.s); sl.s = INVALID_SOCKET;
+                continue;
+            }
+            winner = sl.s;
+            sl.s = INVALID_SOCKET;   // 所有权转移给调用方
+            prefixOut = sl.prefix;
+            MarkGoodIp(host, sl.ip);
+            EnterCriticalSection(&g_dnsCs);
+            g_dnsCache[host].bestIp = sl.ip;
+            g_dnsCache[host].bestAt = GetTickCount();
+            LeaveCriticalSection(&g_dnsCs);
+            break;
+        }
+        if (winner != INVALID_SOCKET) break;
+
+        timeval tv = { 0, 50000 };   // 50ms 轮询，兼顾超时判定精度
+        int r = select(0, &rf, &wf, nullptr, &tv);
+        DWORD now = GetTickCount();
+        if (r > 0) {
+            for (auto& sl : slots) {
+                if (sl.s == INVALID_SOCKET) continue;
+                if (sl.state == 0 && FD_ISSET(sl.s, &wf)) {
+                    int soErr = 0, len = sizeof(soErr);
+                    getsockopt(sl.s, SOL_SOCKET, SO_ERROR, (char*)&soErr, &len);
+                    if (soErr != 0) { closesocket(sl.s); sl.s = INVALID_SOCKET; continue; }
+                    if (hello.empty()) { sl.state = 3; }
+                    else { sl.state = 1; sl.deadline = now + 3000; pumpSend(sl, now); }
+                } else if (sl.state == 1 && FD_ISSET(sl.s, &wf)) {
+                    pumpSend(sl, now);
+                } else if (sl.state == 2 && FD_ISSET(sl.s, &rf)) {
+                    char buf[4096];
+                    int n = recv(sl.s, buf, sizeof(buf), 0);
+                    // 0x16 = Handshake（ServerHello 等）；0x15 Alert / 断开 / 超时一律淘汰
+                    if (n > 0 && (unsigned char)buf[0] == 0x16) {
+                        sl.prefix.assign(buf, n);
+                        sl.state = 3;
+                    } else if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
+                        // 尚无数据，等下次
+                    } else {
+                        closesocket(sl.s); sl.s = INVALID_SOCKET;
+                    }
+                }
+            }
+        }
+        for (auto& sl : slots) {
+            if (sl.s == INVALID_SOCKET) continue;
+            if ((sl.state == 0 || sl.state == 1 || sl.state == 2) &&
+                (int)(now - sl.deadline) >= 0) {
+                closesocket(sl.s); sl.s = INVALID_SOCKET;
+            }
+        }
+    }
+
+    for (auto& sl : slots)
+        if (sl.s != INVALID_SOCKET) { closesocket(sl.s); sl.s = INVALID_SOCKET; }
+
+    if (winner == INVALID_SOCKET) {
+        // 全部候选都连不上：让缓存立即过期，下次连接重新向全部 DoH 源解析，
+        // 避免一直困在已失效的旧 IP 列表里（最长要等 10 分钟 TTL）
+        EnterCriticalSection(&g_dnsCs);
+        auto it = g_dnsCache.find(host);
+        if (it != g_dnsCache.end()) {
+            it->second.updatedAt = 0;
+            it->second.bestIp.clear();
+            it->second.badIps.clear();
+        }
+        LeaveCriticalSection(&g_dnsCs);
+    }
+    return winner;
+}
+
 // 为 SNI 反代建立上游连接（对齐 Steam++ / FastGithub 的 ConnectCallback 思路）：
 // 把客户端真实的 ClientHello 直接发给候选 IP，以“能否收到 TLS ServerHello(0x16)”为判据，
-// 失败/超时/被 RST 就标记该 IP 并立刻换下一个，绝不因单次探测失败而放弃整个域名。
-// 已读到的首段响应写入 prefixOut，由调用方转发给客户端。
+// 并发竞速，最先通过验证的 IP 获胜；已读到的首段响应写入 prefixOut，由调用方转发给客户端。
 static SOCKET ConnectAndVerify(const std::string& host, const std::string& port,
                                const std::string& hello, std::string& prefixOut)
 {
-    prefixOut.clear();
     std::vector<std::string> cands = OrderedCandidates(host, true);
-    for (int pass = 0; pass < 2 && !cands.empty(); ++pass) {
-        for (const auto& ip : cands) {
-            SOCKET s = ConnectIp(ip, port, 3000);
-            if (s == INVALID_SOCKET) { MarkBadIp(host, ip); continue; }
-            if (!hello.empty()) {
-                if (!SendAll(s, hello.data(), (int)hello.size(), 2500)) {
-                    closesocket(s); MarkBadIp(host, ip); continue;
-                }
-                fd_set rf; FD_ZERO(&rf); FD_SET(s, &rf);
-                timeval tv = { 4, 0 };
-                int r = select(0, &rf, nullptr, nullptr, &tv);
-                if (r <= 0) { closesocket(s); MarkBadIp(host, ip); continue; }
-                char buf[4096];
-                int n = recv(s, buf, sizeof(buf), 0);
-                // 0x16 = Handshake(ServerHello)；0x15 = Alert（被拒/被干扰），均换下一个 IP
-                if (n <= 0 || (unsigned char)buf[0] != 0x16) {
-                    closesocket(s); MarkBadIp(host, ip); continue;
-                }
-                // TLS 握手成功还不够：有的节点能握手、证书也匹配，但对本域名只会返回
-                // 400 Bad request（“请停一下”页面），必须经 HTTP 层复检后拉黑换下一个
-                if (IpIsPoison(host, ip)) {
-                    closesocket(s); MarkBadIp(host, ip); continue;
-                }
-                prefixOut.assign(buf, n);
-            }
-            MarkGoodIp(host, ip);
-            EnterCriticalSection(&g_dnsCs);
-            g_dnsCache[host].bestIp = ip;
-            g_dnsCache[host].bestAt = GetTickCount();
-            LeaveCriticalSection(&g_dnsCs);
-            return s;
-        }
-    }
-    // 全部候选都连不上：让缓存立即过期，下次连接重新向全部 DoH 源解析，
-    // 避免一直困在已失效的旧 IP 列表里（最长要等 10 分钟 TTL）
-    EnterCriticalSection(&g_dnsCs);
-    auto it = g_dnsCache.find(host);
-    if (it != g_dnsCache.end()) {
-        it->second.updatedAt = 0;
-        it->second.bestIp.clear();
-        it->second.badIps.clear();
-    }
-    LeaveCriticalSection(&g_dnsCs);
-    return INVALID_SOCKET;
+    if (cands.empty()) { prefixOut.clear(); return INVALID_SOCKET; }
+    return RaceConnect(host, port, cands, hello, prefixOut);
 }
 
-// 普通 TCP 转发（1080 代理 / 非 TLS 路径）：候选逐个尝试，连上即用
+// 普通 TCP 转发（1080 代理 / 非 TLS 路径）：并发竞速，最先连上的即用
 static SOCKET ConnectBest(const std::string& host, const std::string& port, bool allowDoh)
 {
     if (IsIpLiteral(host)) return ConnectIp(host, port, 2500);
     std::vector<std::string> cands = OrderedCandidates(host, allowDoh);
-    for (int pass = 0; pass < 2; ++pass) {
-        for (const auto& ip : cands) {
-            SOCKET s = ConnectIp(ip, port, 3000);
-            if (s != INVALID_SOCKET) {
-                MarkGoodIp(host, ip);
-                EnterCriticalSection(&g_dnsCs);
-                g_dnsCache[host].bestIp = ip;
-                g_dnsCache[host].bestAt = GetTickCount();
-                LeaveCriticalSection(&g_dnsCs);
-                return s;
-            }
-            MarkBadIp(host, ip);
-        }
-    }
-    return INVALID_SOCKET;
+    if (cands.empty()) return INVALID_SOCKET;
+    std::string noPrefix;
+    return RaceConnect(host, port, cands, std::string(), noPrefix);
 }
 
 // 双向转发：支持 TCP 半关闭（一侧 FIN 只 shutdown 另一侧写方向，继续收完剩余数据），
@@ -3491,6 +3592,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow)
 {
+    // 单实例保护：禁止双开导致 443 监听、hosts 写入与托盘图标互相冲突。
+    // 第二个实例发现已有实例时，直接把已有窗口（可能缩在托盘）唤到前台后退出。
+    // 自带 --start 的本进程提权重启除外：此时旧实例正在退出，需要让它接替运行。
+    HANDLE hSingle = CreateMutexW(nullptr, TRUE, L"Local\\GitHubAccel_SingleInstance");
+    bool relaunchStart = (wcsstr(lpCmdLine, L"--start") != nullptr);
+    if (hSingle && GetLastError() == ERROR_ALREADY_EXISTS && !relaunchStart) {
+        HWND exist = nullptr;
+        for (int i = 0; i < 30 && !exist; ++i) {
+            exist = FindWindowW(L"GitHubAccelClass", nullptr);
+            if (!exist) Sleep(50);   // 首实例可能刚在初始化窗口
+        }
+        if (exist) {
+            if (!IsWindowVisible(exist)) ShowWindow(exist, SW_SHOW);
+            if (IsIconic(exist)) ShowWindow(exist, SW_RESTORE);
+            SetWindowPos(exist, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(exist);
+        }
+        CloseHandle(hSingle);
+        return 0;
+    }
+
     SetProcessDPIAware();
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
@@ -3557,5 +3679,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     DestroyIcon(hBigIcon);
     DestroyIcon(hSmallIcon);
     if (g_nid.hIcon && g_nid.hIcon != g_hAppIcon) DestroyIcon(g_nid.hIcon);
+    if (hSingle) CloseHandle(hSingle);
     return (int)msg.wParam;
 }
