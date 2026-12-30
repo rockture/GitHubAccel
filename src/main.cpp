@@ -2026,13 +2026,25 @@ static void RestoreHosts(const std::wstring& reason, bool deleteBackup = true)
     if (!ReadFileBytes(GetHostsBakPath(), original)) {
         // 无备份也要清掉自己的块与 Steam++ 残留，避免 127.0.0.1 黑洞
         std::string current;
-        if (ReadFileBytes(GetHostsPath(), current))
-            WriteFileBytes(GetHostsPath(), StripForeignBlocks(current));
+        if (ReadFileBytes(GetHostsPath(), current)) {
+            std::string cleaned = StripForeignBlocks(current);
+            if (cleaned != current && !WriteFileBytes(GetHostsPath(), cleaned)) {
+                // 非管理员身份写入失败：保留标记文件，等提权后或手动“还原 hosts”再重试
+                g_hostsWarn = true;
+                PostLog(L"hosts 暂未还原（需要管理员权限），请点“还原 hosts”修复", true);
+                return;
+            }
+        }
         FlushDns();
         DeleteFileW(GetHostsFlagPath().c_str());
         return;
     }
-    WriteHostsFromBaseline(original, false);
+    if (!WriteHostsFromBaseline(original, false)) {
+        // 写入失败（如上次被强制结束后以普通权限启动）：保留备份与标记文件，等待下次管理员启动或手动还原
+        g_hostsWarn = true;
+        PostLog(L"hosts 暂未还原（需要管理员权限），请点“还原 hosts”修复", true);
+        return;
+    }
     DeleteFileW(GetHostsFlagPath().c_str());
     if (deleteBackup) DeleteFileW(GetHostsBakPath().c_str());
     if (!reason.empty()) PostLog(reason);
