@@ -59,6 +59,7 @@
 #define IDC_BTN_THEME      2012
 #define IDC_BTN_FLOW_CLEAR 2013
 #define IDC_BTN_FLOW_PAUSE 2014
+#define IDC_BTN_OPENHOSTS  2015
 #define IDC_EDIT_DOMAIN    1005
 #define IDC_EDIT_MODE      1006
 #define ID_TRAY_SHOW       3001
@@ -186,7 +187,7 @@ struct Layout {
     RECT stat, ruleCard, ruleList, logCard;
     RECT svcBtn[6];
     RECT inputLabel, editDomain, editMode, addBtn;
-    RECT diagBtn[3], summary, diagCard, diagList;
+    RECT diagBtn[4], summary, diagCard, diagList;
     RECT flowBtn[2], flowStat[3], flowChart, flowCard, flowList;
 };
 static Layout g_L;
@@ -227,10 +228,11 @@ static void ComputeLayout(int W, int H)
     g_L.editMode    = { g_L.addBtn.left - 8 - 220, inputY, g_L.addBtn.left - 8, inputY + 32 };
     g_L.editDomain  = { 96, inputY, g_L.editMode.left - 8, inputY + 32 };
 
-    g_L.diagBtn[0] = { 16, 146, 126, 180 };
-    g_L.diagBtn[1] = { 134, 146, 244, 180 };
-    g_L.diagBtn[2] = { 252, 146, 378, 180 };
-    g_L.summary    = { 392, 146, w - m, 180 };
+    g_L.diagBtn[0] = { 16, 146, 116, 180 };
+    g_L.diagBtn[1] = { 124, 146, 224, 180 };
+    g_L.diagBtn[2] = { 232, 146, 332, 180 };
+    g_L.diagBtn[3] = { 340, 146, 440, 180 };
+    g_L.summary    = { 454, 146, w - m, 180 };
     g_L.diagCard   = { m, 188, w - m, h - 18 };
     g_L.diagList   = { m + 8, 196, w - m - 8, h - 26 };
 
@@ -3014,8 +3016,8 @@ static void ApplyLayout(HWND hwnd)
     move(GetDlgItem(hwnd, IDC_BTN_ADD), g_L.addBtn);
     move(GetDlgItem(hwnd, IDC_BTN_START), g_L.btnStart);
     move(GetDlgItem(hwnd, IDC_BTN_THEME), g_L.btnTheme);
-    int diagIds[3] = { IDC_BTN_DIAG_ALL, IDC_BTN_DIAG_REFRESH, IDC_BTN_FIXHOSTS };
-    for (int i = 0; i < 3; ++i) move(GetDlgItem(hwnd, diagIds[i]), g_L.diagBtn[i]);
+    int diagIds[4] = { IDC_BTN_DIAG_ALL, IDC_BTN_DIAG_REFRESH, IDC_BTN_OPENHOSTS, IDC_BTN_FIXHOSTS };
+    for (int i = 0; i < 4; ++i) move(GetDlgItem(hwnd, diagIds[i]), g_L.diagBtn[i]);
     move(GetDlgItem(hwnd, IDC_BTN_FLOW_CLEAR), g_L.flowBtn[0]);
     move(GetDlgItem(hwnd, IDC_BTN_FLOW_PAUSE), g_L.flowBtn[1]);
 }
@@ -3029,7 +3031,7 @@ static void SetTab(int t)
     if (g_hFlowList) ShowWindow(g_hFlowList, flow ? SW_SHOW : SW_HIDE);
     int svcIds[] = { IDC_BTN_TOGGLE, IDC_BTN_DELETE, IDC_BTN_RELOAD, IDC_BTN_RESET,
                      IDC_BTN_TEST, IDC_BTN_OPENRULE, IDC_BTN_ADD, IDC_EDIT_DOMAIN, IDC_EDIT_MODE };
-    int diagIds[] = { IDC_BTN_DIAG_ALL, IDC_BTN_DIAG_REFRESH, IDC_BTN_FIXHOSTS };
+    int diagIds[] = { IDC_BTN_DIAG_ALL, IDC_BTN_DIAG_REFRESH, IDC_BTN_OPENHOSTS, IDC_BTN_FIXHOSTS };
     int flowIds[] = { IDC_BTN_FLOW_CLEAR, IDC_BTN_FLOW_PAUSE };
     for (int id : svcIds) if (HWND c = GetDlgItem(g_hMainHwnd, id)) ShowWindow(c, svc ? SW_SHOW : SW_HIDE);
     for (int id : diagIds) if (HWND c = GetDlgItem(g_hMainHwnd, id)) ShowWindow(c, diag ? SW_SHOW : SW_HIDE);
@@ -3119,7 +3121,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         makeButton(IDC_BTN_DIAG_ALL,    L"全部检测", g_L.diagBtn[0]);
         makeButton(IDC_BTN_DIAG_REFRESH,L"刷新缓存", g_L.diagBtn[1]);
-        makeButton(IDC_BTN_FIXHOSTS,    L"还原 hosts", g_L.diagBtn[2]);
+        makeButton(IDC_BTN_OPENHOSTS,   L"打开 hosts", g_L.diagBtn[2]);
+        makeButton(IDC_BTN_FIXHOSTS,    L"还原 hosts", g_L.diagBtn[3]);
         makeButton(IDC_BTN_FLOW_CLEAR,  L"清空统计", g_L.flowBtn[0]);
         makeButton(IDC_BTN_FLOW_PAUSE,  L"暂停曲线", g_L.flowBtn[1]);
 
@@ -3162,6 +3165,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (id == IDC_BTN_START) kind = g_accelRun.load() ? 3 : 2;
         else if (id == IDC_BTN_ADD || id == IDC_BTN_DIAG_ALL) kind = 4;
         else if (id == IDC_BTN_FIXHOSTS) kind = 1;
+        else if (id == IDC_BTN_OPENHOSTS) kind = 5;
         else if (id == IDC_BTN_THEME) kind = 5;
         else if (id == IDC_BTN_FLOW_CLEAR || id == IDC_BTN_FLOW_PAUSE) kind = 5;
         DrawOwnerButton(p, kind);
@@ -3307,12 +3311,42 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         } else if (id == IDC_BTN_DIAG_REFRESH) {
             ClearDnsCache();
             StartDiagAll();
+        } else if (id == IDC_BTN_OPENHOSTS) {
+            // 用记事本打开系统 hosts；非管理员时通过 UAC 提权，保证改完能保存
+            const wchar_t* verb = IsAdmin() ? L"open" : L"runas";
+            HINSTANCE r = ShellExecuteW(hwnd, verb, L"notepad.exe",
+                GetHostsPath().c_str(), nullptr, SW_SHOWNORMAL);
+            if ((INT_PTR)r <= 32) {
+                // 用户取消了 UAC 或提权失败：退回普通方式打开（只读查看）
+                HINSTANCE r2 = ShellExecuteW(hwnd, L"open", GetHostsPath().c_str(),
+                    nullptr, nullptr, SW_SHOWNORMAL);
+                if ((INT_PTR)r2 <= 32) {
+                    SetLog(L"无法打开 hosts 文件：" + GetHostsPath(), true);
+                    return 0;
+                }
+                SetLog(L"已打开 hosts（未提权，可能无法保存；需要写入请重开并允许 UAC）");
+            } else {
+                SetLog(L"已打开 hosts；手动改动后请重启加速或点“还原 hosts”");
+            }
         } else if (id == IDC_BTN_FIXHOSTS) {
             if (!IsAdmin()) {
                 ElevateAndRestart(hwnd);
             } else {
+                bool wasRunning = g_accelRun.load();
+                std::wstring msg = L"确定要还原 hosts 吗？\n\n";
+                msg += L"将清除本程序与 Steam++ 等工具写入的 127.0.0.x 映射，并恢复到最初的 hosts 基线。";
+                if (wasRunning) msg += L"\n\n当前正在加速，确认后会先停止加速。";
+                msg += L"\n\n此操作不可撤销，还原后需要重新点击“启动加速”。";
+                int ret = MessageBoxW(hwnd, msg.c_str(), L"还原 hosts 确认",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+                if (ret != IDYES) {
+                    SetLog(L"已取消还原 hosts，未做改动");
+                    return 0;
+                }
+                if (wasRunning) StopAccel();
                 RestoreHosts(L"已还原 hosts 原始基线，清除 Steam++ / 本程序残留", true);
                 g_hostsWarn = false;
+                UpdateStatus();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
         } else if (id == IDC_BTN_THEME) {
