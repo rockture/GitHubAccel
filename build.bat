@@ -17,6 +17,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
+if not exist app.ico certutil -decode app.ico.b64 app.ico >nul || exit /b 1
 rc /nologo /fo Resource.res Resource.rc || exit /b 1
 cl /nologo /MT /O2 /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /Fe:GitHubAccel.exe main.cpp Resource.res ^
    /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib advapi32.lib shell32.lib ole32.lib ^

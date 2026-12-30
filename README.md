@@ -8,8 +8,6 @@
 
 > 不安装根证书、不解密 HTTPS：只按 TLS SNI 转发原始字节流，证书校验始终由浏览器端到端完成。
 
-![界面截图](docs/screenshot.png)
-
 ## 特性
 
 - **SNI 透传反代**：hosts 把加速域名指向本机回环地址，本地 443 读取 ClientHello 的 SNI 后转发到选出的上游 IP；不终结 TLS，不引入任何根证书。
@@ -47,7 +45,7 @@ cl /nologo /MT /O2 /std:c++20 /EHsc /utf-8 /DUNICODE /D_UNICODE /Fe:GitHubAccel.
    winhttp.lib ws2_32.lib iphlpapi.lib comctl32.lib uxtheme.lib dwmapi.lib
 ```
 
-或直接运行根目录的 `build.bat`。GitHub Actions 每次推送也会自动构建并上传 artifact（见 `.github/workflows/build.yml`）。
+或直接运行根目录的 `build.bat`（首次会自动由 `src/app.ico.b64` 解码出图标 `app.ico`）。GitHub Actions 每次推送也会自动构建并上传 artifact（见 `.github/workflows/build.yml`）。
 
 ## 规则文件 `rules.txt`
 

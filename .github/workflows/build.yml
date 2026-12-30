@@ -18,6 +18,10 @@ jobs:
         with:
           arch: x64
 
+      - name: Decode icon
+        working-directory: src
+        run: certutil -decode app.ico.b64 app.ico
+
       - name: Compile resource
         working-directory: src
         run: rc /nologo /fo Resource.res Resource.rc
