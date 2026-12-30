@@ -68,6 +68,8 @@
 #define WM_APP_TRAY        (WM_APP + 1)
 #define WM_APP_LOG         (WM_APP + 2)
 #define WM_APP_DIAG        (WM_APP + 3)
+// 另一实例请求接管：收到后按托盘“退出”路径退出（停止加速、还原 hosts、清理托盘图标）
+#define WM_APP_GRACEFUL_EXIT (WM_APP + 4)
 
 // ---------------------- 双主题配色（默认浅色，可切换深色） ----------------------
 struct Theme {
@@ -3366,6 +3368,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    case WM_APP_GRACEFUL_EXIT:
+        // 新启动的实例在防双开弹窗里选择了“关闭旧程序并启动新进程”：走标准退出路径
+        g_reallyExit = true;
+        DestroyWindow(hwnd);
+        return 0;
+
     case WM_APP_TRAY:
         if (lParam == WM_LBUTTONUP) {
             ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd);
@@ -3624,30 +3632,368 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// ---------------------- 单实例：重复启动时的选择与接管 ----------------------
+// 把已有实例的窗口（可能在托盘里）唤到前台
+static void BringExistingToFront(HWND exist)
+{
+    if (!exist || !IsWindow(exist)) return;
+    if (!IsWindowVisible(exist)) ShowWindow(exist, SW_SHOW);
+    if (IsIconic(exist)) ShowWindow(exist, SW_RESTORE);
+    SetWindowPos(exist, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetForegroundWindow(exist);
+}
+
+// 放行低权限进程发来的自定义消息（普通权限的新实例通知管理员权限的旧实例退出用）
+static void AllowMessageFromLowerIntegrity(HWND hwnd, UINT msg)
+{
+    using PFN = BOOL (WINAPI*)(HWND, UINT, DWORD, PVOID);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    auto fn = u32 ? (PFN)GetProcAddress(u32, "ChangeWindowMessageFilterEx") : nullptr;
+    if (fn) {
+        struct { DWORD cbSize; DWORD ExtStatus; } f = { sizeof(f), 0 };
+        fn(hwnd, msg, 1 /*MSGFLT_ALLOW*/, &f);
+    }
+}
+
+// 防双开选择弹窗（独立自绘窗口，不依赖主界面的全局状态）
+// 返回 1 = 关闭正在运行的程序并启动新进程；0 = 保持正在运行的程序（唤醒其窗口）
+static int g_askChoice = 0;
+
+struct AskDlgState {
+    int focus = 0;   // 0 = 保持运行并唤醒窗口（默认） 1 = 关闭旧程序并启动新进程
+    int hot = -1;
+    int down = -1;
+    HFONT fTitle = nullptr, fBody = nullptr;
+};
+
+static void AskButtonRect(int w, int h, int idx, RECT& r)
+{
+    const int bw = 208, bh = 38, gap = 12, mx = 24;
+    int x = mx + idx * (bw + gap);
+    int y = h - bh - 24;
+    r = { x, y, x + bw, y + bh };
+}
+
+static void AskDlgPaint(HWND hwnd, AskDlgState& st)
+{
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    const int w = rc.right, h = rc.bottom;
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HBITMAP oldBmp = (HBITMAP)SelectObject(mem, bmp);
+
+    HBRUSH bg = CreateSolidBrush(RGB(247, 249, 253));
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+    SetBkMode(mem, TRANSPARENT);
+
+    HFONT oldFont = (HFONT)SelectObject(mem, st.fTitle);
+    SetTextColor(mem, RGB(32, 41, 56));
+    RECT rt = { 24, 20, w - 24, 52 };
+    DrawTextW(mem, L"已有 GitHub 加速正在运行", -1, &rt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    SelectObject(mem, st.fBody);
+    SetTextColor(mem, RGB(90, 104, 124));
+    const wchar_t* lines[] = {
+        L"同一时间只能运行一个实例，避免端口监听与 hosts 冲突。",
+        L"· 保持运行：唤醒已有窗口，本次启动退出。",
+        L"· 启动新进程：先关闭旧程序并停止加速（会还原 hosts），",
+        L"  再启动本次进程。",
+    };
+    int y = 62;
+    for (const wchar_t* line : lines) {
+        RECT r = { 24, y, w - 24, y + 22 };
+        DrawTextW(mem, line, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += 26;
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        RECT br; AskButtonRect(w, h, i, br);
+        bool primary = (i == 0);
+        bool hover = (st.hot == i);
+        bool press = (st.down == i);
+        COLORREF fill, border, fg;
+        if (primary) {
+            fill = press ? RGB(28, 96, 196) : (hover ? RGB(52, 132, 238) : RGB(40, 120, 230));
+            border = fill; fg = RGB(255, 255, 255);
+        } else {
+            fill = press ? RGB(218, 228, 242) : (hover ? RGB(242, 246, 252) : RGB(255, 255, 255));
+            border = RGB(206, 216, 232); fg = RGB(32, 41, 56);
+        }
+        HBRUSH hb = CreateSolidBrush(fill);
+        HPEN hp = CreatePen(PS_SOLID, 1, border);
+        HBRUSH ob = (HBRUSH)SelectObject(mem, hb);
+        HPEN op = (HPEN)SelectObject(mem, hp);
+        RoundRect(mem, br.left, br.top, br.right, br.bottom, 12, 12);
+        SelectObject(mem, ob); SelectObject(mem, op);
+        DeleteObject(hb); DeleteObject(hp);
+        if (st.focus == i) {
+            // 键盘焦点提示：按钮外圈蓝色描边
+            HPEN fp = CreatePen(PS_SOLID, 1, RGB(40, 120, 230));
+            HPEN ofp = (HPEN)SelectObject(mem, fp);
+            HBRUSH obr = (HBRUSH)SelectObject(mem, GetStockObject(NULL_BRUSH));
+            RoundRect(mem, br.left - 4, br.top - 4, br.right + 4, br.bottom + 4, 16, 16);
+            SelectObject(mem, obr); SelectObject(mem, ofp);
+            DeleteObject(fp);
+        }
+        SelectObject(mem, st.fBody);
+        SetTextColor(mem, fg);
+        RECT tr = br;
+        DrawTextW(mem, primary ? L"保持运行并唤醒窗口" : L"关闭旧程序并启动新进程", -1, &tr,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(mem, oldFont);
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+static LRESULT CALLBACK AskDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    AskDlgState* st = (AskDlgState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg)
+    {
+    case WM_NCCREATE: {
+        auto* cs = (CREATESTRUCTW*)lParam;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        return TRUE;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        if (st) AskDlgPaint(hwnd, *st);
+        return 0;
+    case WM_MOUSEMOVE: {
+        if (!st) return 0;
+        int x = (short)LOWORD(lParam), y = (short)HIWORD(lParam);
+        RECT rc; GetClientRect(hwnd, &rc);
+        int hot = -1;
+        for (int i = 0; i < 2; ++i) {
+            RECT b; AskButtonRect(rc.right, rc.bottom, i, b);
+            if (PtInRect(&b, POINT{ x, y })) hot = i;
+        }
+        if (hot != st->hot) {
+            st->hot = hot;
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&tme);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (st && st->hot != -1) { st->hot = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        if (!st) return 0;
+        int x = (short)LOWORD(lParam), y = (short)HIWORD(lParam);
+        RECT rc; GetClientRect(hwnd, &rc);
+        st->down = -1;
+        for (int i = 0; i < 2; ++i) {
+            RECT b; AskButtonRect(rc.right, rc.bottom, i, b);
+            if (PtInRect(&b, POINT{ x, y })) { st->down = i; st->focus = i; }
+        }
+        SetFocus(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (!st) return 0;
+        int x = (short)LOWORD(lParam), y = (short)HIWORD(lParam);
+        RECT rc; GetClientRect(hwnd, &rc);
+        int hit = -1;
+        for (int i = 0; i < 2; ++i) {
+            RECT b; AskButtonRect(rc.right, rc.bottom, i, b);
+            if (PtInRect(&b, POINT{ x, y })) hit = i;
+        }
+        int down = st->down;
+        st->down = -1;
+        if (hit >= 0 && hit == down) {
+            g_askChoice = (hit == 1) ? 1 : 0;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (!st) break;
+        if (wParam == VK_ESCAPE) { g_askChoice = 0; DestroyWindow(hwnd); return 0; }
+        if (wParam == VK_RETURN || wParam == VK_SPACE) {
+            g_askChoice = (st->focus == 1) ? 1 : 0;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (wParam == VK_TAB || wParam == VK_LEFT || wParam == VK_RIGHT) {
+            st->focus = st->focus ? 0 : 1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        return 0;
+    case WM_CLOSE:
+        g_askChoice = 0;
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static int AskRunningInstanceAction()
+{
+    g_askChoice = 0;
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    // 图标资源含 16/24/32/48/64/128 各尺寸 PNG，直接按系统标题栏尺寸加载即可保留 alpha 透明
+    HICON icoBig = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    HICON icoSmall = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    if (!icoBig) icoBig = icoSmall;
+    if (!icoSmall) icoSmall = icoBig;
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = AskDlgProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = icoBig;
+    wc.hIconSm = icoSmall;
+    wc.lpszClassName = L"GitHubAccelAskDlg";
+    RegisterClassExW(&wc);
+
+    AskDlgState st;
+    st.fTitle = CreateFontW(-21, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"微软雅黑");
+    st.fBody = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"微软雅黑");
+
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    RECT rc = { 0, 0, 476, 238 };
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    int ww = rc.right - rc.left, wh = rc.bottom - rc.top;
+    int sx = (GetSystemMetrics(SM_CXSCREEN) - ww) / 2;
+    int sy = (GetSystemMetrics(SM_CYSCREEN) - wh) / 2;
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST, L"GitHubAccelAskDlg", L"GitHub 加速",
+        style | WS_VISIBLE, sx, sy, ww, wh, nullptr, nullptr, inst, &st);
+    if (hwnd) {
+        SetForegroundWindow(hwnd);
+        SetFocus(hwnd);
+        MSG msg;
+        while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    DeleteObject(st.fTitle);
+    DeleteObject(st.fBody);
+    UnregisterClassW(wc.lpszClassName, inst);
+    if (icoBig) DestroyIcon(icoBig);
+    if (icoSmall && icoSmall != icoBig) DestroyIcon(icoSmall);
+    return g_askChoice;
+}
+
+// 让正在运行的旧实例退出（先请它按标准路径退出并还原 hosts，旧版本不响应时强制结束）
+static bool CloseRunningInstance(HWND exist)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(exist, &pid);
+    DWORD_PTR unused = 0;
+    LRESULT ok = SendMessageTimeoutW(exist, WM_APP_GRACEFUL_EXIT, 0, 0,
+        SMTO_ABORTIFHUNG, 8000, &unused);
+    if (ok) {
+        // 等待旧实例完成 StopAccel（停止监听、还原 hosts）并销毁窗口
+        for (int i = 0; i < 100 && IsWindow(exist); ++i) Sleep(50);
+    }
+    if (!IsWindow(exist)) return true;
+
+    // 旧版本不认识 WM_APP_GRACEFUL_EXIT（或卡死）：强制结束进程
+    if (pid) {
+        HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (hp) {
+            TerminateProcess(hp, 0);
+            WaitForSingleObject(hp, 4000);
+            CloseHandle(hp);
+            for (int i = 0; i < 60 && IsWindow(exist); ++i) Sleep(50);
+        }
+    }
+    return !IsWindow(exist);
+}
+
+// 等单实例互斥对象随旧进程退出而销毁（对象不存在时 OpenMutex 返回 ERROR_FILE_NOT_FOUND）
+static bool WaitSingleInstanceFree(int ms)
+{
+    for (int waited = 0; waited < ms; waited += 50) {
+        HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\GitHubAccel_SingleInstance");
+        if (!m) return true;
+        CloseHandle(m);
+        Sleep(50);
+    }
+    return false;
+}
+
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow)
 {
+    SetProcessDPIAware();   // 提前：防双开弹窗与主窗口使用同一套像素与字体尺寸
+
     // 单实例保护：禁止双开导致 443 监听、hosts 写入与托盘图标互相冲突。
-    // 第二个实例发现已有实例时，直接把已有窗口（可能缩在托盘）唤到前台后退出。
-    // 自带 --start 的本进程提权重启除外：此时旧实例正在退出，需要让它接替运行。
+    // 已有实例运行时弹窗让用户选择：保持正在运行的程序（唤醒窗口），
+    // 或关闭旧程序后启动当前这个新进程。
+    // 自带 --start 的提权重启（旧实例正在退出）与 --replace 的提权接管不弹窗，直接接管。
     HANDLE hSingle = CreateMutexW(nullptr, TRUE, L"Local\\GitHubAccel_SingleInstance");
     bool relaunchStart = (wcsstr(lpCmdLine, L"--start") != nullptr);
+    bool replaceMode = (wcsstr(lpCmdLine, L"--replace") != nullptr);
     if (hSingle && GetLastError() == ERROR_ALREADY_EXISTS && !relaunchStart) {
         HWND exist = nullptr;
         for (int i = 0; i < 30 && !exist; ++i) {
             exist = FindWindowW(L"GitHubAccelClass", nullptr);
             if (!exist) Sleep(50);   // 首实例可能刚在初始化窗口
         }
-        if (exist) {
-            if (!IsWindowVisible(exist)) ShowWindow(exist, SW_SHOW);
-            if (IsIconic(exist)) ShowWindow(exist, SW_RESTORE);
-            SetWindowPos(exist, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-            SetForegroundWindow(exist);
+        if (!exist && !replaceMode) {
+            // 旧实例可能正在启动或退出，静默退出保持原行为
+            CloseHandle(hSingle);
+            return 0;
         }
+        if (exist) {
+            int choice = replaceMode ? 1 : AskRunningInstanceAction();
+            if (choice == 0) {
+                BringExistingToFront(exist);   // 保持正在运行的程序：唤醒其窗口
+                CloseHandle(hSingle);
+                return 0;
+            }
+        }
+        // 选择的“关闭旧程序并启动新进程”：先让旧实例退出，再重新抢单实例锁
         CloseHandle(hSingle);
-        return 0;
+        hSingle = nullptr;
+        bool closed = !exist || CloseRunningInstance(exist);
+        if (closed) closed = WaitSingleInstanceFree(4000);
+        if (closed) {
+            hSingle = CreateMutexW(nullptr, TRUE, L"Local\\GitHubAccel_SingleInstance");
+            if (hSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
+                CloseHandle(hSingle);
+                hSingle = nullptr;
+            }
+        }
+        if (!hSingle) {
+            // 关不掉旧实例多为权限不足（旧实例是管理员）：提权重启自己带 --replace 再试一次
+            if (!replaceMode && !IsAdmin()) {
+                wchar_t exe[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, exe, MAX_PATH);
+                HINSTANCE r = ShellExecuteW(nullptr, L"runas", exe, L"--replace", nullptr, SW_SHOWNORMAL);
+                if ((INT_PTR)r > 32) return 0;
+            }
+            MessageBoxW(nullptr,
+                L"未能关闭正在运行的程序。\n\n请从托盘（或任务栏）的“GitHub 加速”图标右键选择“退出”，然后再重新打开本程序。",
+                L"GitHub 加速", MB_OK | MB_ICONWARNING);
+            if (exist) BringExistingToFront(exist);
+            return 0;
+        }
+        // 已接管单实例锁：继续正常启动流程
     }
 
-    SetProcessDPIAware();
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
 
@@ -3693,6 +4039,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         nullptr, nullptr, hInstance, nullptr);
     if (!hwnd) { WSACleanup(); return 1; }
     g_hMainHwnd = hwnd;
+    // 允许普通权限启动的第二个实例发来自定义退出消息（否则管理员实例会被 UIPI 拦截）
+    AllowMessageFromLowerIntegrity(hwnd, WM_APP_GRACEFUL_EXIT);
 
     ShowWindow(hwnd, nCmdShow);
     SetTab(g_tab);   // 主窗口显示后再校正子控件可见性，避免 WS_EX_COMPOSITED 下初始误显
