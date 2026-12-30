@@ -75,7 +75,7 @@
 struct Theme {
     COLORREF bg, card, head, rowAlt, rowHover, rowSel, border, rowLine;
     COLORREF text, muted, ok, warn, danger, accent, accentDown;
-    COLORREF btn2Bg, btn2Down, btnText;
+    COLORREF btn2Bg, btn2Down, btnText, btn2Border;
 };
 static const Theme THEME_LIGHT = {
     RGB(243, 246, 251), RGB(255, 255, 255), RGB(249, 251, 254),
@@ -84,7 +84,7 @@ static const Theme THEME_LIGHT = {
     RGB(32, 41, 56), RGB(112, 125, 143),
     RGB(24, 165, 94), RGB(205, 132, 14), RGB(216, 62, 74),
     RGB(40, 120, 230), RGB(28, 96, 196),
-    RGB(234, 240, 249), RGB(218, 228, 242), RGB(255, 255, 255)
+    RGB(255, 255, 255), RGB(218, 228, 242), RGB(255, 255, 255), RGB(206, 216, 232)
 };
 static const Theme THEME_DARK = {
     RGB(23, 26, 35), RGB(32, 36, 49), RGB(26, 30, 41),
@@ -93,7 +93,7 @@ static const Theme THEME_DARK = {
     RGB(236, 240, 248), RGB(148, 158, 178),
     RGB(76, 211, 137), RGB(242, 184, 76), RGB(235, 98, 108),
     RGB(72, 149, 239), RGB(52, 118, 196),
-    RGB(52, 58, 76), RGB(42, 47, 62), RGB(255, 255, 255)
+    RGB(52, 58, 76), RGB(42, 47, 62), RGB(255, 255, 255), RGB(66, 75, 96)
 };
 static Theme g_th = THEME_LIGHT;
 static int g_theme = 0;              // 0=浅色 1=深色
@@ -114,6 +114,7 @@ static int g_theme = 0;              // 0=浅色 1=深色
 #define CLR_ACCENT_DOWN g_th.accentDown
 #define CLR_BTN2_BG     g_th.btn2Bg
 #define CLR_BTN2_DOWN   g_th.btn2Down
+#define CLR_BTN2_BORDER g_th.btn2Border
 #define CLR_BTN_TEXT    g_th.btnText
 
 static const unsigned short SNI_PORT  = 443;
@@ -162,6 +163,8 @@ static HWND   g_hFlowList = nullptr;
 static HWND   g_hEditDomain = nullptr;
 static HWND   g_hEditMode = nullptr;
 static HWND   g_hBtnStart = nullptr;
+static HWND   g_hotBtn = nullptr;            // 当前鼠标悬停的自绘按钮（统一样式的悬停高亮）
+static WNDPROC g_btnOldProc = nullptr;       // 自绘按钮的原始 BUTTON 窗口过程
 static HICON  g_hAppIcon = nullptr;
 static NOTIFYICONDATAW g_nid = {};
 static bool g_reallyExit = false;      // 仅托盘“退出”才置位，其余关闭只收起到托盘
@@ -2499,17 +2502,79 @@ static void DrawPill(HDC hdc, RECT rc, const wchar_t* text, COLORREF accent)
     SelectObject(hdc, of);
 }
 
+// 按百分比在两色之间混合（pct 为 b 的占比）
+static COLORREF MixColor(COLORREF a, COLORREF b, int pct)
+{
+    auto ch = [&](int x, int y) { return (BYTE)((x * (100 - pct) + y * pct) / 100); };
+    return RGB(ch(GetRValue(a), GetRValue(b)), ch(GetGValue(a), GetGValue(b)),
+               ch(GetBValue(a), GetBValue(b)));
+}
+
+// 自绘按钮窗口过程：跟踪鼠标悬停，驱动按钮出现与防双开弹窗一致的悬停/按下反馈
+static LRESULT CALLBACK OwnerBtnProc(HWND h, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_MOUSEMOVE:
+        if (g_hotBtn != h) {
+            HWND old = g_hotBtn;
+            g_hotBtn = h;
+            if (old) InvalidateRect(old, nullptr, FALSE);
+            InvalidateRect(h, nullptr, FALSE);
+            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, h, 0 };
+            TrackMouseEvent(&tme);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (g_hotBtn == h) {
+            g_hotBtn = nullptr;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        break;
+    case WM_CAPTURECHANGED:
+    case WM_ENABLE:
+        if (g_hotBtn == h) {
+            g_hotBtn = nullptr;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        break;
+    case WM_NCDESTROY:
+        if (g_hotBtn == h) g_hotBtn = nullptr;
+        break;
+    }
+    return CallWindowProcW(g_btnOldProc, h, msg, wParam, lParam);
+}
+
 static void DrawOwnerButton(DRAWITEMSTRUCT* p, int kind)
 {
     HDC hdc = p->hDC;
     FillRect(hdc, &p->rcItem, p->CtlID == IDC_BTN_THEME ? g_hCardBrush : g_hBgBrush);
-    bool pressed = (p->itemState & ODS_SELECTED) != 0;
-    COLORREF bg = CLR_BTN2_BG, border = CLR_BORDER, fg = CLR_TEXT;
-    if (kind == 1 || kind == 4) { bg = pressed ? CLR_ACCENT_DOWN : CLR_ACCENT; border = bg; fg = CLR_BTN_TEXT; }
-    else if (kind == 2) { bg = pressed ? RGB(52, 168, 106) : CLR_OK; border = bg; fg = RGB(16, 32, 24); }
-    else if (kind == 3) { bg = pressed ? RGB(190, 72, 82) : CLR_DANGER; border = bg; fg = CLR_BTN_TEXT; }
-    else if (kind == 5) { bg = pressed ? CLR_BTN2_DOWN : CLR_BTN2_BG; border = CLR_BORDER; fg = CLR_TEXT; }
-    else if (pressed) { bg = CLR_BTN2_DOWN; }
+    const bool pressed = (p->itemState & ODS_SELECTED) != 0;
+    const bool hot = (g_hotBtn == p->hwndItem) && !(p->itemState & ODS_DISABLED);
+    const bool darkBg = (GetRValue(CLR_BG) + GetGValue(CLR_BG) + GetBValue(CLR_BG)) < 300;
+
+    // 与防双开弹窗一致的配色逻辑：
+    // 主色按钮：常态 = 主色，悬停略微提亮，按下加深；
+    // 次要按钮：常态 = 浅底白/深色卡片 + 细描边，悬停带一点主色，按下再深一档。
+    COLORREF bg = CLR_BTN2_BG, border = CLR_BTN2_BORDER, fg = CLR_TEXT;
+    auto accentColors = [&](COLORREF base, COLORREF press, COLORREF text) {
+        border = base;
+        bg = pressed ? press : (hot ? MixColor(base, RGB(255, 255, 255), darkBg ? 14 : 8) : base);
+        fg = text;
+    };
+    if (kind == 1 || kind == 4) {
+        accentColors(CLR_ACCENT, CLR_ACCENT_DOWN, CLR_BTN_TEXT);
+    } else if (kind == 2) {
+        accentColors(CLR_OK, MixColor(CLR_OK, RGB(0, 0, 0), 18), RGB(16, 32, 24));
+    } else if (kind == 3) {
+        accentColors(CLR_DANGER, MixColor(CLR_DANGER, RGB(0, 0, 0), 18), CLR_BTN_TEXT);
+    } else {
+        // 次要按钮：白底细描边（深色主题为卡片色），悬停带一点主色，按下取主题的按压色
+        if (pressed) bg = CLR_BTN2_DOWN;
+        else if (hot) bg = darkBg ? MixColor(CLR_BTN2_BG, RGB(255, 255, 255), 9)
+                                  : MixColor(CLR_BTN2_BG, CLR_ACCENT, 6);
+        fg = CLR_TEXT;
+    }
+
     HBRUSH hBrush = CreateSolidBrush(bg);
     HPEN hPen = CreatePen(PS_SOLID, 1, border);
     HBRUSH hOldB = (HBRUSH)SelectObject(hdc, hBrush);
@@ -2517,6 +2582,18 @@ static void DrawOwnerButton(DRAWITEMSTRUCT* p, int kind)
     RoundRect(hdc, p->rcItem.left, p->rcItem.top, p->rcItem.right, p->rcItem.bottom, 12, 12);
     SelectObject(hdc, hOldB); SelectObject(hdc, hOldP);
     DeleteObject(hBrush); DeleteObject(hPen);
+
+    // 键盘焦点提示：与弹窗一致的外圈主色描边（鼠标操作时不显示）
+    if ((p->itemState & ODS_FOCUS) && !pressed && !hot &&
+        !(SendMessageW(p->hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        HPEN fp = CreatePen(PS_SOLID, 1, CLR_ACCENT);
+        HPEN ofp = (HPEN)SelectObject(hdc, fp);
+        HBRUSH obr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        RoundRect(hdc, p->rcItem.left - 3, p->rcItem.top - 3, p->rcItem.right + 3, p->rcItem.bottom + 3, 15, 15);
+        SelectObject(hdc, obr); SelectObject(hdc, ofp);
+        DeleteObject(fp);
+    }
+
     wchar_t text[64] = {};
     GetWindowTextW(p->hwndItem, text, 64);
     SetBkMode(hdc, TRANSPARENT);
@@ -3098,6 +3175,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
                 r.left, r.top, rw(r), rh(r), hwnd, (HMENU)(INT_PTR)id, hInst, nullptr);
             SendMessageW(ctrl, WM_SETFONT, (WPARAM)g_hFont, TRUE);
+            if (ctrl) {
+                if (!g_btnOldProc)
+                    g_btnOldProc = (WNDPROC)GetWindowLongPtrW(ctrl, GWLP_WNDPROC);
+                SetWindowLongPtrW(ctrl, GWLP_WNDPROC, (LONG_PTR)OwnerBtnProc);
+            }
             return ctrl;
         };
         g_hBtnStart = makeButton(IDC_BTN_START, L"启动加速", g_L.btnStart);
